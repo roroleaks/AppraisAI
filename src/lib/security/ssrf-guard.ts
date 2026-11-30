@@ -96,16 +96,25 @@ export async function validateSafeHostname(hostname: string): Promise<void> {
     return;
   }
 
-  // Resolve hostname via DNS
-  let records: Array<{ address: string; family: number }>;
+  // Resolve hostname via DNS (retry once / fallback to resolve4 on transient EBUSY)
+  let records: Array<{ address: string; family: number }> = [];
   try {
     records = await dns.lookup(hostname, { all: true });
   } catch (dnsErr: any) {
-    throw new SsrfError(`DNS resolution failed for hostname "${hostname}": ${dnsErr?.message}`);
+    if (dnsErr?.code === 'EBUSY' || dnsErr?.code === 'EAI_AGAIN' || dnsErr?.code === 'ETIMEOUT') {
+      try {
+        const ipv4s = await dns.resolve4(hostname);
+        records = ipv4s.map((address) => ({ address, family: 4 }));
+      } catch (retryErr: any) {
+        throw new Error(`DNS resolution failed for hostname "${hostname}": ${retryErr?.message || dnsErr?.message}`);
+      }
+    } else {
+      throw new Error(`DNS resolution failed for hostname "${hostname}": ${dnsErr?.message}`);
+    }
   }
 
   if (!records || records.length === 0) {
-    throw new SsrfError(`No DNS records found for hostname "${hostname}".`);
+    throw new Error(`No DNS records found for hostname "${hostname}".`);
   }
 
   for (const record of records) {
