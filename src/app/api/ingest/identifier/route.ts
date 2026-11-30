@@ -6,8 +6,66 @@ import { extractBiomedicalPdf } from '@/lib/parsers/pdf-extractor';
 import { cleanBiomedicalTitle, cleanBiomedicalAuthors } from '@/lib/parsers/title-sanitizer';
 import { buildVancouverCitation } from '@/lib/parsers/vancouver-formatter';
 import { ParsedManuscriptPayload } from '@/lib/schemas/ingestion.schema';
-import { safeFetchUrl, SsrfError } from '@/lib/security/ssrf-guard';
+import { safeFetchUrl, SsrfError, HttpFetchError } from '@/lib/security/ssrf-guard';
 import crypto from 'crypto';
+
+function decodeHtmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ');
+}
+
+function extractMetaMap(html: string): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const metaTags = html.matchAll(/<meta\b([^>]+)>/gi);
+  for (const tag of metaTags) {
+    const attrs = tag[1];
+    const nameMatch = attrs.match(/(?:name|property)\s*=\s*["']([^"']+)["']/i);
+    const contentMatch = attrs.match(/content\s*=\s*["']([^"']*)["']/i);
+    if (nameMatch && contentMatch) {
+      const key = nameMatch[1].toLowerCase().trim();
+      const val = decodeHtmlEntities(contentMatch[1]).trim();
+      if (val) {
+        const list = map.get(key) || [];
+        list.push(val);
+        map.set(key, list);
+      }
+    }
+  }
+  return map;
+}
+
+function firstMeta(map: Map<string, string[]>, keys: string[]): string | undefined {
+  for (const k of keys) {
+    const vals = map.get(k.toLowerCase());
+    if (vals && vals.length > 0) return vals[0];
+  }
+  return undefined;
+}
+
+function allMeta(map: Map<string, string[]>, keys: string[]): string[] {
+  const out: string[] = [];
+  for (const k of keys) {
+    const vals = map.get(k.toLowerCase());
+    if (vals) out.push(...vals);
+  }
+  return out;
+}
+
+function isBotBlockHtml(title: string, bodyText: string): boolean {
+  const t = title.toLowerCase();
+  if (/^(access restricted|just a moment\.\.\.|attention required!?|robot check|403 forbidden|429 too many requests|verify you are human)/i.test(t)) {
+    return true;
+  }
+  if (/detected unusual activity from your device|enable javascript and cookies to continue|cf-browser-verification|why have i been blocked/i.test(bodyText)) {
+    return true;
+  }
+  return false;
+}
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -99,14 +157,13 @@ export async function POST(req: NextRequest) {
 
         // 1B. HTML Open-Access Article Ingestion
         const html = fetchRes.buffer.toString('utf-8');
+        const metaMap = extractMetaMap(html);
 
         // Check if the HTML links to a full-text PDF via Highwire / Dublin Core meta tags
-        const pdfMetaMatch = html.match(
-          /<meta\s+name=["'](?:citation_pdf_url|dc\.relation\.isformatof)["']\s+content=["']([^"']+)["']/i
-        );
-        if (pdfMetaMatch && pdfMetaMatch[1]) {
+        const pdfMetaUrl = firstMeta(metaMap, ['citation_pdf_url', 'dc.relation.isformatof']);
+        if (pdfMetaUrl) {
           try {
-            const fullPdfUrl = new URL(pdfMetaMatch[1], fetchRes.finalUrl).toString();
+            const fullPdfUrl = new URL(pdfMetaUrl, fetchRes.finalUrl).toString();
             const pdfRes = await safeFetchUrl(fullPdfUrl, {
               headers: BROWSER_HEADERS,
               maxRedirects: 3,
@@ -144,42 +201,97 @@ export async function POST(req: NextRequest) {
           }
         }
 
-          // Parse Article Metadata from HTML Meta Tags
-          const titleMatch = html.match(/<meta\s+name=["'](?:citation_title|dc\.title|title)["']\s+content=["']([^"']+)["']/i);
-          const rawTitle = titleMatch ? titleMatch[1] : (html.match(/<title>([^<]+)<\/title>/i)?.[1] || '');
+          // Parse Article Metadata from HTML Meta Tags (attribute-order independent)
+          const rawTitle =
+            firstMeta(metaMap, ['citation_title', 'dc.title', 'og:title', 'title']) ||
+            decodeHtmlEntities(html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || '');
           const cleanTitle = cleanBiomedicalTitle(rawTitle);
 
-          const authorsMatches = [...html.matchAll(/<meta\s+name=["'](?:citation_author|dc\.creator)["']\s+content=["']([^"']+)["']/gi)];
-          const rawAuthors = authorsMatches.map((m) => m[1]);
+          const rawAuthors = allMeta(metaMap, ['citation_author', 'dc.creator']);
           const authors = cleanBiomedicalAuthors(rawAuthors);
 
-          const journalMatch = html.match(/<meta\s+name=["'](?:citation_journal_title|dc\.source)["']\s+content=["']([^"']+)["']/i);
-          const journal = journalMatch ? journalMatch[1].trim() : 'Biomedical Journal';
+          const journal =
+            firstMeta(metaMap, ['citation_journal_title', 'dc.source', 'og:site_name']) ||
+            'Biomedical Journal';
 
-          const yearMatch = html.match(/<meta\s+name=["'](?:citation_publication_date|citation_date|dc\.date)["']\s+content=["'](\d{4})[^"']*["']/i);
+          const rawDate = firstMeta(metaMap, ['citation_publication_date', 'citation_date', 'dc.date']) || '';
+          const yearMatch = rawDate.match(/\b(\d{4})\b/);
           const publicationYear = yearMatch ? parseInt(yearMatch[1], 10) : new Date().getFullYear();
 
-          const doiMatch = html.match(/<meta\s+name=["'](?:citation_doi|dc\.identifier)["']\s+content=["']([^"']+)["']/i);
-          const doi = doiMatch ? doiMatch[1].trim() : undefined;
+          const rawDoiMeta = firstMeta(metaMap, ['citation_doi', 'dc.identifier', 'prism.doi']);
+          const doiExtracted = rawDoiMeta?.match(/10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+/)?.[0];
+          const doi = doiExtracted ? doiExtracted.replace(/[.,;)]+$/, '') : undefined;
 
           // Extract Abstract from meta or common DOM selectors
-          const abstractMeta = html.match(/<meta\s+name=["'](?:citation_abstract|dc\.description|description)["']\s+content=["']([^"']+)["']/i);
-          let abstractText = abstractMeta ? abstractMeta[1].replace(/<[^>]+>/g, '').trim() : '';
+          let abstractText = (
+            firstMeta(metaMap, ['citation_abstract', 'dc.description', 'og:description', 'description']) || ''
+          )
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
 
           if (!abstractText || abstractText.length < 50) {
             const bodyAbstractMatch = html.match(/(?:<section[^>]*class=["'][^"']*abstract[^"']*["'][^>]*>|<div[^>]*class=["'][^"']*abstract[^"']*["'][^>]*>)([\s\S]*?)<\/(?:section|div)>/i);
             if (bodyAbstractMatch) {
-              abstractText = bodyAbstractMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+              abstractText = decodeHtmlEntities(bodyAbstractMatch[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
             }
           }
 
           // Clean body text
-          const bodyText = html
-            .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, ' ')
-            .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, ' ')
-            .replace(/<[^>]+>/g, ' ')
+          const bodyText = decodeHtmlEntities(
+            html
+              .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, ' ')
+              .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, ' ')
+              .replace(/<[^>]+>/g, ' ')
+          )
             .replace(/\s+/g, ' ')
             .trim();
+
+          if (isBotBlockHtml(rawTitle, bodyText)) {
+            const host = new URL(fetchRes.finalUrl).hostname;
+            return NextResponse.json(
+              {
+                error: `The publisher website (${host}) blocked automated access with an anti-bot challenge. Please enter the article's DOI or PMID instead, or download and upload the PDF directly.`,
+              },
+              { status: 422 }
+            );
+          }
+
+          // If HTML had a DOI but no substantial abstract, try enriching from Europe PMC / Crossref
+          if (doi && (!abstractText || abstractText.length < 50)) {
+            const pmcFromDoi = await resolveEuropePmcArticle(doi).catch(() => null);
+            if (pmcFromDoi && pmcFromDoi.abstract && pmcFromDoi.abstract.length > 50) {
+              return NextResponse.json({
+                id: crypto.randomUUID(),
+                metadata: {
+                  title: pmcFromDoi.title,
+                  authors: pmcFromDoi.authors,
+                  journal: pmcFromDoi.journal,
+                  publicationYear: pmcFromDoi.publicationYear,
+                  volume: pmcFromDoi.volume,
+                  issue: pmcFromDoi.issue,
+                  pages: pmcFromDoi.pages,
+                  doi: pmcFromDoi.doi,
+                  pmid: pmcFromDoi.pmid,
+                  pmcid: pmcFromDoi.pmcid,
+                  vancouverCitation: pmcFromDoi.vancouverCitation,
+                  sourceDepth: pmcFromDoi.sourceDepth,
+                  openAccess: pmcFromDoi.openAccess,
+                  resolvedUrl: fetchRes.finalUrl,
+                  publicationTypes: pmcFromDoi.publicationTypes,
+                  meshHeadings: pmcFromDoi.meshHeadings,
+                  affiliations: pmcFromDoi.affiliations,
+                },
+                retraction: pmcFromDoi.retraction,
+                abstract: pmcFromDoi.abstract,
+                fullText: pmcFromDoi.fullText,
+                sections: pmcFromDoi.sections,
+                tablesRaw: pmcFromDoi.tablesRaw,
+                contentAvailable: true,
+                extractedAt: new Date().toISOString(),
+              } satisfies ParsedManuscriptPayload);
+            }
+          }
 
           const vancouverCitation = buildVancouverCitation({
             authors,
@@ -200,7 +312,7 @@ export async function POST(req: NextRequest) {
               vancouverCitation,
               sourceDepth: 'FULL_TEXT_HTML',
               openAccess: true,
-              resolvedUrl: targetUrl,
+              resolvedUrl: fetchRes.finalUrl,
             },
             abstract: abstractText || cleanTitle,
             fullText: bodyText.slice(0, 40000),
@@ -215,8 +327,44 @@ export async function POST(req: NextRequest) {
         if (urlFetchError instanceof SsrfError) {
           return NextResponse.json({ error: urlFetchError.message }, { status: 403 });
         }
+        const host = (() => {
+          try {
+            return new URL(targetUrl).hostname;
+          } catch {
+            return targetUrl;
+          }
+        })();
+        if (urlFetchError instanceof HttpFetchError) {
+          if ([401, 403, 429, 503].includes(urlFetchError.status)) {
+            return NextResponse.json(
+              {
+                error: `The publisher website (${host}) blocked or rate-limited automated access (HTTP ${urlFetchError.status}). Please enter the article's DOI or PMID instead, or download and upload the PDF directly.`,
+              },
+              { status: 422 }
+            );
+          }
+          if (urlFetchError.status === 404) {
+            return NextResponse.json(
+              {
+                error: `The article URL returned HTTP 404 (Not Found). Please check the URL, enter the DOI/PMID, or upload the PDF directly.`,
+              },
+              { status: 404 }
+            );
+          }
+          return NextResponse.json(
+            {
+              error: `The publisher website (${host}) returned HTTP ${urlFetchError.status}. Please enter the article's DOI/PMID or upload the PDF directly.`,
+            },
+            { status: 502 }
+          );
+        }
         console.warn(`Direct URL fetch failed for ${targetUrl}:`, urlFetchError?.message);
-        // Fall through to Europe PMC / Crossref lookup if applicable
+        return NextResponse.json(
+          {
+            error: `Could not retrieve the article from ${host} (${urlFetchError?.message || 'connection failed'}). Please enter the article's DOI/PMID or upload the PDF directly.`,
+          },
+          { status: 502 }
+        );
       }
     }
 

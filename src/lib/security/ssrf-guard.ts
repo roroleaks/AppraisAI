@@ -1,10 +1,24 @@
 import dns from 'node:dns/promises';
+import https from 'node:https';
 import net from 'node:net';
 
 export class SsrfError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'SsrfError';
+  }
+}
+
+export class HttpFetchError extends Error {
+  status: number;
+  statusText: string;
+  url: string;
+  constructor(status: number, statusText: string, url: string) {
+    super(`Fetch failed with HTTP status ${status}: ${statusText}`);
+    this.name = 'HttpFetchError';
+    this.status = status;
+    this.statusText = statusText;
+    this.url = url;
   }
 }
 
@@ -119,6 +133,63 @@ export interface SafeFetchResult {
 }
 
 /**
+ * Fallback HTTPS request using node:https for servers that use HTTP/1.0 or
+ * reset undici/fetch TLS connections (ECONNRESET / HPE_*).
+ */
+function nodeHttpsGet(
+  targetUrl: string,
+  headers: Record<string, string> | undefined,
+  timeoutMs: number,
+  maxSizeBytes: number
+): Promise<{ status: number; statusText: string; headers: Headers; buffer: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = https.get(targetUrl, { headers: headers || {}, timeout: timeoutMs }, (res) => {
+      const respHeaders = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) respHeaders.append(k, item);
+        } else if (typeof v === 'string') {
+          respHeaders.set(k, v);
+        }
+      }
+
+      const contentLength = respHeaders.get('content-length');
+      if (contentLength && parseInt(contentLength, 10) > maxSizeBytes) {
+        req.destroy();
+        reject(new Error(`Response size (${contentLength} bytes) exceeds maximum permitted limit of ${maxSizeBytes} bytes.`));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      res.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.length;
+        if (totalBytes > maxSizeBytes) {
+          req.destroy();
+          reject(new Error(`Downloaded response size (${totalBytes} bytes) exceeds maximum permitted limit of ${maxSizeBytes} bytes.`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode || 0,
+          statusText: res.statusMessage || '',
+          headers: respHeaders,
+          buffer: Buffer.concat(chunks),
+        });
+      });
+      res.on('error', reject);
+    });
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Fetch timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', reject);
+  });
+}
+
+/**
  * SSRF-hardened fetch client:
  * 1. Strict https: scheme only
  * 2. DNS resolution check before connecting (rejects private, loopback, link-local, cloud metadata)
@@ -153,57 +224,79 @@ export async function safeFetchUrl(
     // 2. DNS Resolution and IP checking
     await validateSafeHostname(parsed.hostname);
 
-    // 3. Perform fetch with timeout
+    // 3. Perform fetch with timeout (with node:https fallback for HTTP/1.0 / ECONNRESET servers)
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error(`Fetch timed out after ${timeoutMs}ms`)), timeoutMs);
 
-    let res: Response;
+    let status = 0;
+    let statusText = '';
+    let respHeaders: Headers;
+    let buffer: Buffer;
+
     try {
-      res = await fetch(currentUrl, {
+      const res = await fetch(currentUrl, {
         method: 'GET',
         headers: options.headers,
         redirect: 'manual', // Manual redirect control to inspect every hop
         signal: controller.signal,
       });
-    } finally {
       clearTimeout(timer);
+      status = res.status;
+      statusText = res.statusText;
+      respHeaders = res.headers;
+
+      if (![301, 302, 303, 307, 308].includes(status)) {
+        if (!res.ok) {
+          throw new HttpFetchError(status, statusText, currentUrl);
+        }
+        const contentLength = respHeaders.get('content-length');
+        if (contentLength && parseInt(contentLength, 10) > maxSizeBytes) {
+          throw new Error(`Response size (${contentLength} bytes) exceeds maximum permitted limit of ${maxSizeBytes} bytes.`);
+        }
+        const arrayBuffer = await res.arrayBuffer();
+        if (arrayBuffer.byteLength > maxSizeBytes) {
+          throw new Error(`Downloaded response size (${arrayBuffer.byteLength} bytes) exceeds maximum permitted limit of ${maxSizeBytes} bytes.`);
+        }
+        buffer = Buffer.from(arrayBuffer);
+      } else {
+        buffer = Buffer.alloc(0);
+      }
+    } catch (fetchErr: any) {
+      clearTimeout(timer);
+      if (fetchErr instanceof HttpFetchError || fetchErr instanceof SsrfError) {
+        throw fetchErr;
+      }
+      // Retry once with node:https when undici fails on HTTP/1.0 or TLS ECONNRESET
+      const fallback = await nodeHttpsGet(currentUrl, options.headers, timeoutMs, maxSizeBytes);
+      status = fallback.status;
+      statusText = fallback.statusText;
+      respHeaders = fallback.headers;
+      buffer = fallback.buffer;
+      if (![301, 302, 303, 307, 308].includes(status) && (status < 200 || status >= 300)) {
+        throw new HttpFetchError(status, statusText, currentUrl);
+      }
     }
 
     // 4. Handle redirects
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
+    if ([301, 302, 303, 307, 308].includes(status)) {
       redirectCount++;
       if (redirectCount > maxRedirects) {
         throw new SsrfError(`Exceeded maximum redirect limit of ${maxRedirects}.`);
       }
-      const location = res.headers.get('location');
+      const location = respHeaders.get('location');
       if (!location) {
-        throw new SsrfError(`Redirect status ${res.status} received without Location header.`);
+        throw new SsrfError(`Redirect status ${status} received without Location header.`);
       }
       currentUrl = new URL(location, currentUrl).toString();
       continue;
     }
 
-    if (!res.ok) {
-      throw new Error(`Fetch failed with HTTP status ${res.status}: ${res.statusText}`);
-    }
-
-    // 5. Size check
-    const contentLength = res.headers.get('content-length');
-    if (contentLength && parseInt(contentLength, 10) > maxSizeBytes) {
-      throw new Error(`Response size (${contentLength} bytes) exceeds maximum permitted limit of ${maxSizeBytes} bytes.`);
-    }
-
-    const arrayBuffer = await res.arrayBuffer();
-    if (arrayBuffer.byteLength > maxSizeBytes) {
-      throw new Error(`Downloaded response size (${arrayBuffer.byteLength} bytes) exceeds maximum permitted limit of ${maxSizeBytes} bytes.`);
-    }
-
     return {
       finalUrl: currentUrl,
-      status: res.status,
-      headers: res.headers,
-      buffer: Buffer.from(arrayBuffer),
-      contentType: res.headers.get('content-type') || '',
+      status,
+      headers: respHeaders,
+      buffer,
+      contentType: respHeaders.get('content-type') || '',
     };
   }
 }
